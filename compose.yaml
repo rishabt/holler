@@ -1,0 +1,17 @@
+services:
+  holler:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8787:8787" # localhost only; put Tailscale or an HTTPS proxy in front
+    volumes:
+      - ./config:/config:ro
+      - repos:/repos
+      - data:/data
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  repos:
+  data:
