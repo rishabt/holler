@@ -1,0 +1,4 @@
+.env
+config/holler.toml
+data/
+__pycache__/
