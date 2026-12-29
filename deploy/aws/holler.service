@@ -1,0 +1,15 @@
+[Unit]
+Description=Holler
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/holler.env
+ExecStart=/bin/bash /opt/holler/deploy/aws/start.sh
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target

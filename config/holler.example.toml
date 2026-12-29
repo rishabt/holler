@@ -1,0 +1,37 @@
+# Optional. HOLLER_REPOS alone is enough to start; copy this to holler.toml for
+# aliases, other agents or time limits. Secrets go in .env, never here.
+
+[server]
+port = 8787
+max_parallel = 2        # jobs at once
+timeout_minutes = 30    # per job
+
+[ntfy]
+url = "https://ntfy.sh" # or your own ntfy server
+# The topic goes in .env as NTFY_TOPIC: anyone who knows it can read your pushes.
+
+# The first agent is the default. "{prompt}" is replaced by the task and passed
+# as a single argument, never through a shell.
+[agents.claude]
+command = [
+  "claude", "-p", "{prompt}",
+  "--permission-mode", "acceptEdits",
+  # Commands the agent may run without asking. Keep this list short.
+  "--allowedTools", "Bash(npm test:*),Bash(pytest:*),Bash(git diff:*),Bash(git log:*)",
+]
+
+# Any agent that takes a prompt, edits files and exits will work:
+# [agents.other]
+# command = ["some-agent", "run", "{prompt}"]
+
+# The name is what you say out loud. Add aliases for what dictation mishears.
+[repos.billing]
+path = "/repos/billing"
+url = "https://github.com/you/billing.git" # cloned on first use if path is missing
+base = "main" # optional, defaults to the repo's default branch
+aliases = ["payments"]
+
+[repos.dashboard]
+path = "/repos/dashboard"
+url = "https://github.com/you/dashboard.git"
+aliases = ["dash", "admin panel"]

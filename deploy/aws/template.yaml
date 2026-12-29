@@ -1,0 +1,258 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Holler - start coding agents from Siri, in your own AWS account.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Required}
+        Parameters: [Repos, GitHubToken, AnthropicApiKey]
+      - Label: {default: Usually left alone}
+        Parameters: [HollerSource, HollerVersion, InstanceType, Image]
+
+Parameters:
+  Repos:
+    Type: String
+    Description: GitHub repos the agent may work on, separated by commas. Example - you/billing,you/dashboard
+    AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+( *, *[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)*$'
+  GitHubToken:
+    Type: String
+    NoEcho: true
+    Description: Fine-grained token for only those repos, with read and write access to contents and pull requests.
+    AllowedPattern: '^[A-Za-z0-9_]+$'
+  AnthropicApiKey:
+    Type: String
+    NoEcho: true
+    Description: API key for Claude Code. Set a spending limit on it.
+    AllowedPattern: '^[A-Za-z0-9_-]+$'
+  HollerSource:
+    Type: String
+    Default: https://github.com/rishabt/holler.git
+    Description: Public git repo to install Holler from.
+    AllowedPattern: '^https://[A-Za-z0-9_./-]+$'
+  HollerVersion:
+    Type: String
+    Default: main
+    Description: Branch or tag to install.
+    AllowedPattern: '^[A-Za-z0-9_./-]+$'
+  InstanceType:
+    Type: String
+    Default: t4g.medium
+    AllowedValues: [t4g.medium, t4g.large, t4g.xlarge]
+  Image:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+
+Resources:
+  # Secrets. Kept apart because changing a generated secret makes a new value,
+  # and the token should survive a change of repos or keys.
+  Token:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Holler token for the Siri Shortcut
+      GenerateSecretString: {PasswordLength: 48, ExcludePunctuation: true}
+  Settings:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Holler repos and keys
+      SecretString: !Sub '{"HOLLER_REPOS":"${Repos}","GH_TOKEN":"${GitHubToken}","ANTHROPIC_API_KEY":"${AnthropicApiKey}"}'
+
+  # Network
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.80.0.0/24
+      Tags: [{Key: Name, Value: !Ref AWS::StackName}]
+  Internet:
+    Type: AWS::EC2::InternetGateway
+  InternetAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Internet}
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.80.0.0/25, MapPublicIpOnLaunch: true}
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetAttachment
+    Properties:
+      RouteTableId: !Ref Routes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Internet
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Subnet, RouteTableId: !Ref Routes}
+  ProxySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties: {GroupDescription: Holler proxy, VpcId: !Ref Vpc}
+  ServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Holler server - reachable from the proxy only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8787
+          ToPort: 8787
+          SourceSecurityGroupId: !Ref ProxySecurityGroup
+
+  # Server
+  ServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: holler
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref Token, !Ref Settings]
+              - Effect: Allow
+                Action: cloudformation:SignalResource
+                Resource: !Ref AWS::StackId
+  ServerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref ServerRole]}
+  Server:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    CreationPolicy:
+      ResourceSignal: {Count: 1, Timeout: PT20M}
+    Properties:
+      ImageId: !Ref Image
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref ServerSecurityGroup]
+      IamInstanceProfile: !Ref ServerProfile
+      # Hop limit 1 keeps the agent's container away from this server's AWS role.
+      MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 30, VolumeType: gp3, Encrypted: true}
+      Tags: [{Key: Name, Value: !Ref AWS::StackName}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            set -euo pipefail
+            signal() {
+              aws cloudformation signal-resource --region ${AWS::Region} \
+                --stack-name ${AWS::StackId} --logical-resource-id Server \
+                --unique-id first-boot --status "$1"
+            }
+            trap 'signal FAILURE' ERR
+            cat > /etc/holler.env <<'EOF'
+            AWS_REGION=${AWS::Region}
+            TOKEN_SECRET=${Token}
+            SETTINGS_SECRET=${Settings}
+            NTFY_TOPIC=holler-${Id}
+            EOF
+            dnf install -y docker git
+            systemctl enable --now docker
+            git clone --depth 1 --branch '${HollerVersion}' '${HollerSource}' /opt/holler
+            cp /opt/holler/deploy/aws/holler.service /etc/systemd/system/
+            systemctl daemon-reload
+            systemctl enable holler
+            systemctl start holler
+            signal SUCCESS
+          - Id: !Select [2, !Split ["/", !Ref AWS::StackId]]
+
+  # Public HTTPS address: API Gateway -> small proxy -> server's private IP
+  ProxyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+  Proxy:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Role: !GetAtt ProxyRole.Arn
+      Timeout: 15
+      MemorySize: 256
+      VpcConfig:
+        SubnetIds: [!Ref Subnet]
+        SecurityGroupIds: [!Ref ProxySecurityGroup]
+      Environment:
+        Variables: {TARGET: !Sub "http://${Server.PrivateIp}:8787"}
+      Code:
+        ZipFile: |
+          import base64, json, os, urllib.error, urllib.request
+
+          def handler(event, context):
+              body = event.get("body") or ""
+              data = base64.b64decode(body) if event.get("isBase64Encoded") else body.encode()
+              method = event["requestContext"]["http"]["method"]
+              request = urllib.request.Request(
+                  os.environ["TARGET"] + event["rawPath"],
+                  data=data if method == "POST" else None,
+                  headers={"Authorization": event["headers"].get("authorization", "")},
+                  method=method,
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=10) as response:
+                      status, text = response.status, response.read().decode()
+              except urllib.error.HTTPError as error:
+                  status, text = error.code, error.read().decode()
+              except OSError:
+                  status = 502
+                  text = json.dumps({"reply": "Your Holler server isn't answering.", "ask": "no"})
+              return {"statusCode": status, "body": text,
+                      "headers": {"content-type": "application/json"}}
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties: {Name: !Ref AWS::StackName, ProtocolType: HTTP}
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings: {ThrottlingRateLimit: 5, ThrottlingBurstLimit: 10}
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Proxy.Arn
+      PayloadFormatVersion: "2.0"
+  SayRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref Api, RouteKey: POST /say, Target: !Sub "integrations/${ApiIntegration}"}
+  HealthRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: {ApiId: !Ref Api, RouteKey: GET /health, Target: !Sub "integrations/${ApiIntegration}"}
+  ApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Proxy
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*
+
+Outputs:
+  Step1Url:
+    Description: Paste this into the Shortcut when it asks for your URL
+    Value: !Sub ${Api.ApiEndpoint}/say
+  Step2Token:
+    Description: Open this, choose Retrieve secret value, and paste the value when the Shortcut asks for your token
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/secretsmanager/secret?name=${Token}&region=${AWS::Region}
+  Step3NtfyTopic:
+    Description: Subscribe to this topic in the ntfy app. Keep it private
+    Value: !Sub
+      - holler-${Id}
+      - Id: !Select [2, !Split ["/", !Ref AWS::StackId]]
